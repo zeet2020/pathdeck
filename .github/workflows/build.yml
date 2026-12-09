@@ -70,6 +70,7 @@ jobs:
         with:
           path: dist
           merge-multiple: true
-      - run: ls -la dist && gh release create "$GITHUB_REF_NAME" dist/* --title "pathdeck $GITHUB_REF_NAME" --generate-notes
+          skip-decompress: true # keep the .zip/.tar.gz as they are
+      - run: ls -la dist && gh release create "$GITHUB_REF_NAME" dist/*.zip dist/*.tar.gz --title "pathdeck $GITHUB_REF_NAME" --generate-notes
         env:
           GH_TOKEN: ${{ github.token }}
