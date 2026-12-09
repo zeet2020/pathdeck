@@ -1,0 +1,36 @@
+[package]
+name = "pathdeck"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Switch PATH folders on and off (e.g. two ffmpeg builds) from a small window or the tray"
+license = "MIT"
+repository = "https://github.com/zeet2020/pathdeck"
+
+[dependencies]
+eframe = { version = "0.38.0", default-features = false, features = ["accesskit", "default_fonts", "glow", "wayland", "x11"] }
+rfd = "0.18.0"
+
+[target."cfg(unix)".dependencies]
+ksni = { version = "0.3.8", features = ["blocking"] }
+
+[target."cfg(windows)".dependencies]
+tray-icon = "0.28.0"
+winreg = "0.56.0"
+windows-sys = { version = "0.101.0", features = [
+    "Win32_Foundation",
+    "Win32_System_Environment",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[build-dependencies]
+embed-resource = "3.0.12"
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true
+panic = "abort"

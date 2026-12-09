@@ -1,0 +1,75 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: write # release job creates the GitHub release
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # built on 24.04 so the binary runs on Ubuntu 24.04 and newer (glibc 2.39)
+          - os: ubuntu-24.04
+            artifact: pathdeck-linux-x86_64.tar.gz
+          - os: windows-latest
+            artifact: pathdeck-windows-x86_64.zip
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Linux build deps
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libgtk-3-dev zsh
+
+      - run: rustup update stable && rustup default stable && rustup component add clippy
+      - run: cargo clippy --release -- -D warnings
+      - run: cargo test --release
+      - name: Shell script tests
+        if: runner.os == 'Linux'
+        run: zsh test.sh && bash test.sh
+      - run: cargo build --release
+
+      - name: Package (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          mkdir -p dist/pathdeck
+          cp target/release/pathdeck pathdeck.sh assets/pathdeck.png assets/pathdeck.desktop LICENSE README.md dist/pathdeck/
+          tar -C dist -czf ${{ matrix.artifact }} pathdeck
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory dist/pathdeck | Out-Null
+          Copy-Item target/release/pathdeck.exe, pathdeck.ps1, LICENSE, README.md dist/pathdeck
+          Compress-Archive dist/pathdeck ${{ matrix.artifact }}
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.artifact }}
+          path: ${{ matrix.artifact }}
+          archive: false
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: Tag must match Cargo.toml version
+        run: |
+          v=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          [ "$GITHUB_REF_NAME" = "v$v" ] || { echo "tag $GITHUB_REF_NAME does not match Cargo.toml version $v"; exit 1; }
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - run: ls -la dist && gh release create "$GITHUB_REF_NAME" dist/* --title "pathdeck $GITHUB_REF_NAME" --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}

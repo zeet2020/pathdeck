@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#1f2a37"/><stop offset="1" stop-color="#111820"/>
+    </linearGradient>
+    <linearGradient id="top" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#3fd6a6"/><stop offset="1" stop-color="#1f9d7a"/>
+    </linearGradient>
+  </defs>
+  <rect x="8" y="8" width="240" height="240" rx="52" fill="url(#bg)"/>
+  <!-- deck: two cards behind, fanned -->
+  <rect x="70" y="40" width="140" height="150" rx="20" fill="#5b6b8c" transform="rotate(12 140 115)"/>
+  <rect x="58" y="48" width="140" height="150" rx="20" fill="#8a7bd8" transform="rotate(5 128 123)"/>
+  <!-- top card -->
+  <rect x="46" y="62" width="140" height="150" rx="20" fill="url(#top)"/>
+  <!-- terminal prompt >_ -->
+  <path d="M78 108 L112 135 L78 162" fill="none" stroke="#0e1a16" stroke-width="16" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="122" y="152" width="40" height="15" rx="7.5" fill="#0e1a16"/>
+</svg>

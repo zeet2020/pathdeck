@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=pathdeck
+Comment=Switch PATH folders on and off
+Exec=pathdeck --gui
+Icon=pathdeck
+Categories=Utility;
+Terminal=false
