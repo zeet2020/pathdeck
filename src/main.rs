@@ -416,15 +416,19 @@ mod tests {
         assert_eq!(names(), ["a", "b", "c"]);
         toggle("c");
         toggle("a"); // activation order does not matter, card order does
-        unsafe { std::env::set_var("PATH", "/x/a/:/opt/tool/bin:/usr/bin") };
-        let cs = cards();
-        let rows: Vec<String> = search_order(&cs)
-            .iter()
-            .map(|r| r.card.map_or(r.dir.clone(), |i| cs[i].name.clone()))
-            .collect();
-        // your switched-on cards first (in card order), then what was already on PATH
-        assert_eq!(rows, ["a", "c", "/opt/tool/bin", "/usr/bin"]);
-        assert!(already_on_path("/usr/bin/") && !already_on_path("/x/a"));
+        // search order comes from this process's PATH on Linux (from the registry on Windows)
+        #[cfg(unix)]
+        {
+            unsafe { std::env::set_var("PATH", "/x/a/:/opt/tool/bin:/usr/bin") };
+            let cs = cards();
+            let rows: Vec<String> = search_order(&cs)
+                .iter()
+                .map(|r| r.card.map_or(r.dir.clone(), |i| cs[i].name.clone()))
+                .collect();
+            // your switched-on cards first (in card order), then what was already on PATH
+            assert_eq!(rows, ["a", "c", "/opt/tool/bin", "/usr/bin"]);
+            assert!(already_on_path("/usr/bin/") && !already_on_path("/x/a"));
+        }
         toggle("c");
         assert_eq!(read("active"), ["a"]);
 
