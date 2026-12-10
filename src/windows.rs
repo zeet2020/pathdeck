@@ -1,5 +1,5 @@
 use crate::*;
-use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
+use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use winreg::{RegKey, RegValue, enums::*};
@@ -21,59 +21,67 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
 }
 
-/// System mode: active folders go into the machine PATH (wins over everything).
-pub(crate) fn system_mode() -> bool {
-    read("scope").first().is_some_and(|s| s == "system")
+fn reg_string(s: &str) -> RegValue<'static> {
+    RegValue {
+        bytes: string_to_utf16(s).into(),
+        vtype: if s.contains('%') { REG_EXPAND_SZ } else { REG_SZ },
+    }
 }
 
-/// Rewrite one Path value. Writes only if it changes, so the HKLM key is only
-/// opened for writing (needs admin) when there is really something to do.
-/// Keeps the value's type (REG_EXPAND_SZ stays expandable, so %VARS% keep working).
-fn apply_key(root: isize, sub: &str, backup: &str, registered: &[String], active: &[String]) -> std::io::Result<bool> {
-    let root = RegKey::predef(root as _);
-    let (cur, vtype) = match root.open_subkey(sub)?.get_raw_value("Path") {
+/// Each card is a User variable (NAME = folder). Switched-on cards are referenced as %NAME% at
+/// the front of the User PATH, in list order; everything else in PATH stays as it is.
+/// pathdeck remembers which variables it made ("vars" file) and only ever deletes those.
+/// The System PATH and System variables are never touched.
+pub(crate) fn apply() -> std::io::Result<()> {
+    let cs = cards();
+    let key = RegKey::predef(HKEY_CURRENT_USER).open_subkey_with_flags("Environment", KEY_READ | KEY_WRITE)?;
+    let made = read("vars");
+    // never overwrite a variable pathdeck did not create
+    if let Some(c) = cs
+        .iter()
+        .find(|c| !made.iter().any(|m| m.eq_ignore_ascii_case(&c.name)) && key.get_raw_value(&c.name).is_ok())
+    {
+        return Err(std::io::Error::other(format!(
+            "{} already exists as a User variable. Rename the card.",
+            c.name
+        )));
+    }
+    let mut changed = false;
+    for gone in made.iter().filter(|m| !cs.iter().any(|c| c.name.eq_ignore_ascii_case(m))) {
+        changed |= key.delete_value(gone).is_ok();
+    }
+    for c in &cs {
+        if key.get_value::<String, _>(&c.name).ok().as_deref() != Some(c.dir.as_str()) {
+            key.set_raw_value(&c.name, &reg_string(&c.dir))?;
+            changed = true;
+        }
+    }
+    write("vars", &cs.iter().map(|c| c.name.clone()).collect::<Vec<_>>());
+
+    // PATH: drop our references (and plain folders from older versions), then ours first
+    let (cur, vtype) = match key.get_raw_value("Path") {
         Ok(v) => (utf16_to_string(&v.bytes), v.vtype),
         Err(_) => (String::new(), REG_EXPAND_SZ),
     };
-    let new = rewrite_path(&cur, ';', registered, active);
-    if new == cur {
-        return Ok(false);
-    }
-    let key = root.open_subkey_with_flags(sub, KEY_READ | KEY_WRITE)?;
-    // one-time safety copy of the PATH as it was before pathdeck ever touched it
-    let bak = dir().join(backup);
-    if !bak.exists() {
-        fs::write(&bak, &cur)?;
-    }
-    key.set_raw_value(
-        "Path",
-        &RegValue {
-            bytes: string_to_utf16(&new).into(),
-            vtype,
-        },
-    )?;
-    Ok(true)
-}
-
-/// Active folders go into the chosen PATH (user or system) and are stripped from the other,
-/// then Windows is told the environment changed.
-pub(crate) fn apply() -> std::io::Result<()> {
-    let list = entries();
-    let registered: Vec<String> = list.iter().map(|(_, d)| d.clone()).collect();
-    let active: Vec<String> = read("active")
-        .iter()
-        .filter_map(|a| list.iter().find(|(n, _)| n == a).map(|(_, d)| d.clone()))
-        .collect();
-    let (user_active, sys_active): (&[String], &[String]) = if system_mode() { (&[], &active) } else { (&active, &[]) };
-    let mut changed = apply_key(HKEY_CURRENT_USER as _, "Environment", "path-backup.txt", &registered, user_active)?;
-    match apply_key(HKEY_LOCAL_MACHINE as _, SYS_ENV, "path-backup-system.txt", &registered, sys_active) {
-        Ok(c) => changed |= c,
-        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-            // not elevated: let an elevated copy of ourselves do it (one UAC prompt)
-            run_elevated_apply()?;
-            return Ok(()); // the elevated copy broadcasts
+    let ours: Vec<String> = cs.iter().flat_map(|c| [var_ref(&c.name), c.dir.clone()]).collect();
+    let on: Vec<String> = cs.iter().filter(|c| c.on).map(|c| var_ref(&c.name)).collect();
+    let new = rewrite_path(&cur, ';', &ours, &on);
+    if new != cur {
+        // one-time safety copy of the User PATH as it was before pathdeck ever touched it
+        let bak = dir().join("path-backup.txt");
+        if !bak.exists() {
+            fs::write(&bak, &cur)?;
         }
-        Err(e) => return Err(e),
+        // %VAR% references only expand in an expandable string
+        let vtype = if new.contains('%') { REG_EXPAND_SZ } else { vtype };
+        key.set_raw_value(
+            "Path",
+            &RegValue {
+                bytes: string_to_utf16(&new).into(),
+                vtype,
+            },
+        )?;
+        changed = true;
     }
     if changed {
         let what = wide("Environment");
@@ -92,39 +100,22 @@ pub(crate) fn apply() -> std::io::Result<()> {
     Ok(())
 }
 
-/// Start `pathdeck.exe --apply <config dir>` as admin and wait for it.
-/// The dir is passed so an admin from another account still reads this user's config.
-fn run_elevated_apply() -> std::io::Result<()> {
-    use windows_sys::Win32::Foundation::CloseHandle;
-    use windows_sys::Win32::System::Threading::{GetExitCodeProcess, INFINITE, WaitForSingleObject};
-    use windows_sys::Win32::UI::Shell::*;
-    let exe = wide(&std::env::current_exe()?.display().to_string());
-    let args = wide(&format!("--apply \"{}\"", dir().display()));
-    let verb = wide("runas");
-    let mut info: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
-    info.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
-    info.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC;
-    info.lpVerb = verb.as_ptr();
-    info.lpFile = exe.as_ptr();
-    info.lpParameters = args.as_ptr();
-    info.nShow = SW_HIDE;
-    if unsafe { ShellExecuteExW(&mut info) } == 0 {
-        return Err(std::io::Error::other("admin rights refused, system PATH not changed"));
+/// System and User variables from the registry: (name, value as stored, "System"/"User").
+pub(crate) fn env_vars() -> Vec<(String, String, &'static str)> {
+    let mut out = Vec::new();
+    for (root, sub, src) in [(HKEY_LOCAL_MACHINE, SYS_ENV, "System"), (HKEY_CURRENT_USER, "Environment", "User")] {
+        let Ok(k) = RegKey::predef(root).open_subkey(sub) else { continue };
+        for (name, v) in k.enum_values().flatten() {
+            if matches!(v.vtype, REG_SZ | REG_EXPAND_SZ) {
+                out.push((name, utf16_to_string(&v.bytes), src));
+            }
+        }
     }
-    let mut code = 1u32;
-    unsafe {
-        WaitForSingleObject(info.hProcess, INFINITE);
-        GetExitCodeProcess(info.hProcess, &mut code);
-        CloseHandle(info.hProcess);
-    }
-    if code != 0 {
-        return Err(std::io::Error::other("elevated update failed, system PATH not changed"));
-    }
-    Ok(())
+    out
 }
 
 /// Expand %VARS% the way Windows does for REG_EXPAND_SZ.
-fn expand(s: &str) -> String {
+pub(crate) fn expand(s: &str) -> String {
     use windows_sys::Win32::System::Environment::ExpandEnvironmentStringsW;
     let src = wide(s);
     let n = unsafe { ExpandEnvironmentStringsW(src.as_ptr(), std::ptr::null_mut(), 0) };
@@ -136,16 +127,31 @@ fn expand(s: &str) -> String {
     String::from_utf16_lossy(&buf[..n as usize - 1])
 }
 
+fn read_path(root: isize, sub: &str) -> String {
+    RegKey::predef(root as _)
+        .open_subkey(sub)
+        .and_then(|k| k.get_raw_value("Path"))
+        .map(|v| utf16_to_string(&v.bytes))
+        .unwrap_or_default()
+}
+
+/// System and User PATH entries exactly as stored (%VARS% kept).
+pub(crate) fn current_path() -> Vec<(&'static str, Vec<String>)> {
+    let split = |s: String| s.split(';').filter(|p| !p.is_empty()).map(String::from).collect();
+    vec![
+        ("System", split(read_path(HKEY_LOCAL_MACHINE as _, SYS_ENV))),
+        ("User", split(read_path(HKEY_CURRENT_USER as _, "Environment"))),
+    ]
+}
+
 /// PATH as a freshly logged-in process would see it: system PATH, then user PATH.
 fn fresh_path() -> String {
-    let get = |root: isize, sub: &str| {
-        RegKey::predef(root as _)
-            .open_subkey(sub)
-            .and_then(|k| k.get_raw_value("Path"))
-            .map(|v| expand(&utf16_to_string(&v.bytes)))
-            .unwrap_or_default()
-    };
-    let parts = [get(HKEY_LOCAL_MACHINE as _, SYS_ENV), get(HKEY_CURRENT_USER as _, "Environment")];
+    // our variables were set after this process started, so resolve %NAME% ourselves first
+    let mut user = read_path(HKEY_CURRENT_USER as _, "Environment");
+    for c in cards() {
+        user = user.replace(&var_ref(&c.name), &c.dir);
+    }
+    let parts = [expand(&read_path(HKEY_LOCAL_MACHINE as _, SYS_ENV)), expand(&user)];
     parts.iter().filter(|p| !p.is_empty()).cloned().collect::<Vec<_>>().join(";")
 }
 
@@ -160,10 +166,6 @@ pub(crate) fn launch(name: &str) {
     if let Err(e) = std::process::Command::new(&exe).env("PATH", fresh_path()).current_dir(home).spawn() {
         error(&format!("Could not start {exe}: {e}"));
     }
-}
-
-fn is_active(name: &str) -> bool {
-    read("active").iter().any(|a| a == name)
 }
 
 pub(crate) fn autostart_on() -> bool {
@@ -190,51 +192,11 @@ fn error(msg: &str) {
         .show();
 }
 
+/// The tray only opens the window; folders are managed there.
 fn build_menu() -> Menu {
     let menu = Menu::new();
-    let list = entries();
-    let active = read("active");
-    for (n, d) in &list {
-        let _ = menu.append(&CheckMenuItem::with_id(
-            format!("t:{n}"),
-            format!("{n}    {d}"),
-            true,
-            active.contains(n),
-            None,
-        ));
-    }
-    if list.is_empty() {
-        let _ = menu.append(&MenuItem::new("(no paths yet)", false, None));
-    }
-    let rm = Submenu::new("Remove", !list.is_empty());
-    for (n, _) in &list {
-        let _ = rm.append(&MenuItem::with_id(format!("r:{n}"), n, true, None));
-    }
-    let apps: Vec<(String, String)> = read("apps")
-        .iter()
-        .filter_map(|l| l.split_once(' ').map(|(n, e)| (n.into(), e.into())))
-        .collect();
-    let launch = Submenu::new("Launch with this PATH", true);
-    for (n, e) in &apps {
-        let _ = launch.append(&MenuItem::with_id(format!("l:{n}"), format!("{n}    {e}"), true, None));
-    }
-    let rm_app = Submenu::new("Remove app", !apps.is_empty());
-    for (n, _) in &apps {
-        let _ = rm_app.append(&MenuItem::with_id(format!("lr:{n}"), n, true, None));
-    }
-    let _ = launch.append_items(&[
-        &PredefinedMenuItem::separator(),
-        &MenuItem::with_id("la", "Add app…", true, None),
-        &rm_app,
-    ]);
     let _ = menu.append_items(&[
-        &PredefinedMenuItem::separator(),
-        &MenuItem::with_id("open", "Open window…", true, None),
-        &launch,
-        &PredefinedMenuItem::separator(),
-        &MenuItem::with_id("add", "Add path…", true, None),
-        &rm,
-        &CheckMenuItem::with_id("sys", "System PATH (admin)", true, system_mode(), None),
+        &MenuItem::with_id("open", "Open pathdeck", true, None),
         &CheckMenuItem::with_id("auto", "Start with Windows", true, autostart_on(), None),
         &PredefinedMenuItem::separator(),
         &MenuItem::with_id("quit", "Quit", true, None),
@@ -242,81 +204,16 @@ fn build_menu() -> Menu {
     menu
 }
 
-fn open_window() {
-    if let Ok(exe) = std::env::current_exe() {
-        let _ = std::process::Command::new(exe).arg("--gui").spawn();
-    }
-}
-
 fn handle(id: &str) {
-    if id == "open" {
-        return open_window();
-    }
-    if let Some(name) = id.strip_prefix("l:") {
-        return launch(name);
-    } else if let Some(name) = id.strip_prefix("lr:") {
-        return write(
-            "apps",
-            &read("apps")
-                .into_iter()
-                .filter(|l| l.split(' ').next() != Some(name))
-                .collect::<Vec<_>>(),
-        );
-    } else if id == "la" {
-        if let Some(p) = rfd::FileDialog::new()
-            .set_title("Pick an app to launch")
-            .add_filter("Programs", &["exe", "bat", "cmd"])
-            .pick_file()
-        {
-            let name = p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or("app".into());
-            add_entry("apps", &name, &p.display().to_string());
-        }
-        return;
-    }
-    if let Some(name) = id.strip_prefix("t:") {
-        let _ = toggle(name);
-    } else if let Some(name) = id.strip_prefix("r:") {
-        // take it out of PATH while it is still registered, then forget it
-        if is_active(name) {
-            let _ = toggle(name);
-            if let Err(e) = apply() {
-                return error(&format!("Could not update PATH: {e}"));
+    match id {
+        "open" => open_window(),
+        "auto" => {
+            if let Err(e) = set_autostart(!autostart_on()) {
+                error(&format!("Could not change autostart: {e}"));
             }
         }
-        remove(name);
-    } else if id == "add" {
-        if let Some(p) = rfd::FileDialog::new()
-            .set_title("Pick the folder that holds the .exe")
-            .pick_folder()
-        {
-            let p = p.display().to_string();
-            add_entry("paths", &guess_name(&p), &p);
-        }
-    } else if id == "auto" {
-        if let Err(e) = set_autostart(!autostart_on()) {
-            error(&format!("Could not change autostart: {e}"));
-        }
-    } else if id == "sys" {
-        let old = read("scope");
-        write("scope", &[if system_mode() { "user" } else { "system" }.to_string()]);
-        if let Err(e) = apply() {
-            write("scope", &old); // UAC refused: go back so folders stay where they were
-            let _ = apply();
-            return error(&format!(
-                "Could not switch to {}: {e}",
-                if old.first().is_some_and(|s| s == "system") {
-                    "user PATH"
-                } else {
-                    "system PATH"
-                }
-            ));
-        }
-        return;
-    } else if id == "quit" {
-        std::process::exit(0);
-    }
-    if let Err(e) = apply() {
-        error(&format!("Could not update PATH: {e}"));
+        "quit" => std::process::exit(0),
+        _ => {}
     }
 }
 
@@ -325,27 +222,15 @@ fn icon() -> Icon {
 }
 
 pub fn run() {
-    // elevated helper started by run_elevated_apply: apply and exit, no tray
-    let args: Vec<String> = std::env::args().collect();
-    if args.get(1).is_some_and(|a| a == "--apply") {
-        if let Some(d) = args.get(2) {
-            unsafe { std::env::set_var("PATHDECK_DIR", d) }; // single-threaded at this point
-        }
-        std::process::exit(if apply().is_ok() { 0 } else { 1 });
-    }
     if let Err(e) = apply() {
         error(&format!("Could not update PATH: {e}"));
     }
-    let tray = TrayIconBuilder::new()
+    let _tray = TrayIconBuilder::new()
         .with_menu(Box::new(build_menu()))
-        .with_tooltip("pathdeck: switch PATH folders")
+        .with_tooltip("pathdeck: click to open")
         .with_icon(icon())
         .build()
         .expect("cannot create tray icon");
-    // wake once a second so changes made in the window show up in the menu
-    unsafe { SetTimer(std::ptr::null_mut(), 0, 1000, None) };
-    let state = || (read("paths"), read("active"), read("apps"), read("scope"));
-    let mut last = state();
     let mut msg: MSG = unsafe { std::mem::zeroed() };
     // plain Win32 message loop; menu clicks arrive on MenuEvent's channel
     while unsafe { GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) } > 0 {
@@ -366,10 +251,70 @@ pub fn run() {
         while let Ok(ev) = MenuEvent::receiver().try_recv() {
             handle(&ev.id.0);
         }
-        let now = state();
-        if now != last {
-            last = now;
-            tray.set_menu(Some(Box::new(build_menu())));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The whole idea relies on Windows expanding a User variable referenced from the User PATH
+    /// when it builds a new logon environment. Check that for real (runs on the Windows CI runner).
+    #[test]
+    fn user_var_in_user_path_expands_for_new_processes() {
+        use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+        use windows_sys::Win32::Security::TOKEN_QUERY;
+        use windows_sys::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock};
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+        let key = RegKey::predef(HKEY_CURRENT_USER)
+            .open_subkey_with_flags("Environment", KEY_READ | KEY_WRITE)
+            .unwrap();
+        let old = key.get_raw_value("Path").ok();
+        let cur = old.as_ref().map(|v| utf16_to_string(&v.bytes)).unwrap_or_default();
+        key.set_raw_value("PATHDECK_TEST_DIR", &reg_string(r"C:\pathdeck-test\bin"))
+            .unwrap();
+        let path = format!("%PATHDECK_TEST_DIR%;{cur}");
+        key.set_raw_value(
+            "Path",
+            &RegValue {
+                bytes: string_to_utf16(&path).into(),
+                vtype: REG_EXPAND_SZ,
+            },
+        )
+        .unwrap();
+
+        // build the environment a newly logged-on process would get
+        let mut block = std::ptr::null_mut();
+        let found = unsafe {
+            let mut token: HANDLE = std::ptr::null_mut();
+            assert!(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) != 0);
+            assert!(CreateEnvironmentBlock(&mut block, token, 0) != 0);
+            CloseHandle(token);
+            // block: NAME=VALUE\0 ... \0\0 in UTF-16
+            let mut p = block as *const u16;
+            let mut path_value = String::new();
+            loop {
+                let len = (0..).take_while(|&i| *p.add(i) != 0).count();
+                if len == 0 {
+                    break;
+                }
+                let s = String::from_utf16_lossy(std::slice::from_raw_parts(p, len));
+                if let Some(v) = s.strip_prefix("Path=").or_else(|| s.strip_prefix("PATH=")) {
+                    path_value = v.to_string();
+                }
+                p = p.add(len + 1);
+            }
+            DestroyEnvironmentBlock(block);
+            path_value
+        };
+
+        // restore before asserting, so a failure leaves the runner as it was
+        match old {
+            Some(v) => key.set_raw_value("Path", &v).unwrap(),
+            None => key.delete_value("Path").unwrap(),
         }
+        key.delete_value("PATHDECK_TEST_DIR").unwrap();
+        assert!(found.to_lowercase().contains(r"c:\pathdeck-test\bin"), "Path was: {found}");
     }
 }

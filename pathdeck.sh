@@ -1,16 +1,18 @@
-# pathdeck: name PATH dirs, flip which ones are active. Works in zsh and bash.
-# Install: echo 'source ~/Public/window-enviroment-setter/pathdeck.sh' >> ~/.zshrc
+# pathdeck for zsh and bash: applies your pathdeck folders to PATH at every prompt.
+# Install: echo 'source /path/to/pathdeck.sh' >> ~/.zshrc   (or ~/.bashrc)
 #
-#   pathdeck add hdr  ~/builds/ffmpeg-svtav1hdr/bin   register a dir under a name
-#   pathdeck add av1  ~/builds/ffmpeg-svtav1/bin
-#   pathdeck use hdr [other...]   make exactly these active (first one wins on conflicts)
-#   pathdeck on NAME / off NAME   toggle one, keep the rest
-#   pathdeck pick                 numbered menu, choose several: "1 3"
-#   pathdeck ls                   list (* = active)
-#   pathdeck rm NAME              forget it
+# Each folder is an environment variable: FFMPEG_HDR=~/builds/ffmpeg-svtav1hdr/bin.
+# The pathdeck window (pathdeck --gui) is the main way to use it. From a shell:
+#   pathdeck add FFMPEG_HDR ~/builds/ffmpeg-svtav1hdr/bin   add a folder (at the bottom of the list)
+#   pathdeck on NAME... / off NAME...                switch folders on or off
+#   pathdeck use NAME...       switch on exactly these (higher in the list wins)
+#   pathdeck ls                list (* = on)
+#   pathdeck rm NAME           forget a folder (and unset its variable)
 #
-# Active set is saved, so every new shell starts with it.
-# The prompt shows what is active in this shell, e.g. "[ffmpeg-hdr] ~ $".
+# Every folder is exported as its variable (on or off). PATH becomes: your switched-on
+# folders in list order, then the PATH you already had.
+# System paths (anything already on PATH) are never changed.
+# The prompt shows your switched-on folders, e.g. "[FFMPEG_HDR] ~ $".
 # Set PATHDECK_NO_PROMPT=1 before sourcing to skip that (use $PATHDECK_PROMPT in your own theme).
 
 PATHDECK_DIR="${PATHDECK_DIR:-$HOME/.config/pathdeck}"
@@ -20,49 +22,61 @@ _pathdeck_drop() { awk -v n="$2" '$1!=n' "$1" > "$1.tmp" && mv "$1.tmp" "$1"; }
 
 _pathdeck_apply() {
   [ -f "$PATHDECK_DIR/paths" ] || return 0
-  local p=":$PATH:" pre="" name dir
-  # strip every registered dir, then prepend only the active ones, in order
-  while read -r name dir; do p="${p//:"$dir":/:}"; done < "$PATHDECK_DIR/paths"
-  while read -r name; do
-    dir="$(_pathdeck_dir "$name")"; [ -n "$dir" ] && pre="$pre$dir:"
-  done < "$PATHDECK_DIR/active"
+  local p=":$PATH:" pre="" names="" vars="" name dir
+  # strip your folders, then put the switched-on ones first, in list order
+  while read -r name dir; do
+    p="${p//:"$dir":/:}"
+    case "$name" in PATH|[!A-Za-z_]*|*[!A-Za-z0-9_]*) ;; *) export "$name=$dir"; vars="$vars $name" ;; esac
+  done < "$PATHDECK_DIR/paths"
+  # unset variables of folders that were removed or renamed
+  for name in $(echo "${_PATHDECK_VARS-}"); do case " $vars " in *" $name "*) ;; *) unset "$name" ;; esac; done
+  _PATHDECK_VARS="$vars"
+  while read -r name dir; do
+    grep -Fqx "$name" "$PATHDECK_DIR/active" || continue
+    pre="$pre$dir:"; names="$names${names:+,}$name"
+  done < "$PATHDECK_DIR/paths"
   p="${p#:}"; PATH="$pre${p%:}"; export PATH
-  PATHDECK_PROMPT="$(paste -sd, "$PATHDECK_DIR/active")"; [ -n "$PATHDECK_PROMPT" ] && PATHDECK_PROMPT="[$PATHDECK_PROMPT] "
+  PATHDECK_PROMPT="${names:+[$names] }"
   hash -r
 }
 
 pathdeck() {
   mkdir -p "$PATHDECK_DIR"; touch "$PATHDECK_DIR/paths" "$PATHDECK_DIR/active"
-  local cmd="${1:-ls}" n name dir nums; [ $# -gt 0 ] && shift
+  local cmd="${1:-ls}" n name dir; [ $# -gt 0 ] && shift
   case "$cmd" in
     add)
       [ $# -eq 2 ] && [ -d "$2" ] || { echo "usage: pathdeck add NAME EXISTING_DIR" >&2; return 1; }
+      case "$1" in [!A-Z_]*|*[!A-Z0-9_]*) echo "NAME must be a variable name: A-Z, 0-9 and _, e.g. FFMPEG_HDR" >&2; return 1 ;; esac
+      if [ -z "$(_pathdeck_dir "$1")" ] && { [ "$1" = PATH ] || printenv "$1" >/dev/null; }; then
+        echo "$1 is already a variable; pick another name" >&2; return 1
+      fi
+      dir="$(cd "$2" && pwd)"
+      if ! awk -v d="$dir" '{ sub(/^[^ ]+ /, "") } $0==d { f=1 } END { exit !f }' "$PATHDECK_DIR/paths"; then
+        case ":$PATH:" in *:"$dir":*|*:"$dir/":*)
+          echo "$dir is already on PATH; pathdeck does not change system paths" >&2; return 1 ;;
+        esac
+      fi
       _pathdeck_drop "$PATHDECK_DIR/paths" "$1"
-      echo "$1 $(cd "$2" && pwd)" >> "$PATHDECK_DIR/paths" ;;
-    rm)  for n; do _pathdeck_drop "$PATHDECK_DIR/paths" "$n"; _pathdeck_drop "$PATHDECK_DIR/active" "$n"; done ;;
+      echo "$1 $dir" >> "$PATHDECK_DIR/paths" ;;
+    rm) for n; do _pathdeck_drop "$PATHDECK_DIR/paths" "$n"; _pathdeck_drop "$PATHDECK_DIR/active" "$n"; done ;;
     use|on)
       for n; do [ -n "$(_pathdeck_dir "$n")" ] || { echo "unknown: $n (see pathdeck ls)" >&2; return 1; }; done
       [ "$cmd" = use ] && : > "$PATHDECK_DIR/active"
       for n; do _pathdeck_drop "$PATHDECK_DIR/active" "$n"; echo "$n" >> "$PATHDECK_DIR/active"; done ;;
     off) for n; do _pathdeck_drop "$PATHDECK_DIR/active" "$n"; done ;;
-    pick)
-      awk '{ print NR ") " $0 }' "$PATHDECK_DIR/paths"
-      printf 'numbers to activate (space separated, empty = none): '; read -r nums
-      : > "$PATHDECK_DIR/active"
-      for n in $(echo "$nums"); do awk -v i="$n" 'NR==i { print $1 }' "$PATHDECK_DIR/paths" >> "$PATHDECK_DIR/active"; done ;;
     ls)
       while read -r name dir; do
         if grep -Fqx "$name" "$PATHDECK_DIR/active"; then n='*'; else n=' '; fi
-        printf '%s %-12s %s\n' "$n" "$name" "$dir"
+        printf '%s %-16s %s\n' "$n" "$name" "$dir"
       done < "$PATHDECK_DIR/paths"
       return ;;
-    *) echo "commands: add use on off pick ls rm" >&2; return 1 ;;
+    *) echo "commands: add on off use ls rm" >&2; return 1 ;;
   esac
   _pathdeck_apply
   pathdeck ls
 }
 
-# Re-apply at each prompt if config changed (tray app or another terminal flipped it).
+# Re-apply at each prompt if the list changed (window, tray or another terminal).
 _pathdeck_sync() {
   local s; s="$(cat "$PATHDECK_DIR/paths" "$PATHDECK_DIR/active" 2>/dev/null)" || :
   [ "$s" = "${_PATHDECK_LAST-}" ] || { _PATHDECK_LAST="$s"; _pathdeck_apply; }

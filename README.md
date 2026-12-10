@@ -7,14 +7,19 @@ the same tool side by side, e.g. ffmpeg with SVT-AV1-HDR and ffmpeg with regular
 
 ## How it works
 
-- Add folders (e.g. each ffmpeg's `bin`) and switch them on or off.
-- Switching one on switches off any other folder that has a program with the same name,
-  so two ffmpeg builds act like a switch. Unrelated folders stay as they are.
-- **Windows:** pathdeck rewrites your user PATH (or system PATH, asks for admin) in the registry.
-  New terminals and apps get it right away. "Launch with this PATH" starts apps with the new PATH.
-- **Linux:** pathdeck saves the choice in `~/.config/pathdeck`. `pathdeck.sh` applies it in every
-  open zsh/bash at the next prompt.
-- Your terminal prompt shows what is active, e.g. `[ffmpeg-svtav1hdr] ~ $`.
+- Each folder you add is an environment variable, e.g. `FFMPEG_HDR = C:\ffmpeg-hdr\bin`.
+  You pick the name (letters, digits, `_`); names that already exist are refused.
+- Switch any number on. A switched-on variable goes at the **front** of PATH, so it wins over
+  what was already there. Drag cards (or use the arrows) to set priority: the higher card wins.
+  Each card shows which programs it provides and which ones something higher up takes instead.
+- **Windows:** the variables are User variables and the User PATH gets `%FFMPEG_HDR%`.
+  New terminals and apps get it right away. Windows always searches the System PATH first,
+  so a program there still wins; the card tells you when that happens.
+- **Linux:** `pathdeck.sh` exports the variables and puts the switched-on folders at the front of
+  PATH in every open zsh/bash, at the next prompt.
+- System variables and paths are never changed. "Show system variables" lists them read-only
+  (values that look like secrets are hidden).
+- Your terminal prompt shows your switched-on variables, e.g. `[FFMPEG_HDR] ~ $`.
 
 ## Install
 
@@ -34,7 +39,7 @@ install -Dm644 pathdeck.desktop ~/.local/share/applications/pathdeck.desktop
 echo 'source ~/.local/share/pathdeck/pathdeck.sh' >> ~/.zshrc   # or ~/.bashrc
 ```
 
-Run `pathdeck` for the tray, `pathdeck --gui` for the window. In a shell: `pathdeck ls`, `pathdeck use NAME`.
+Run `pathdeck` for the tray, `pathdeck --gui` for the window. In a shell: `pathdeck add FFMPEG_HDR ~/ffmpeg-hdr/bin`, `pathdeck on FFMPEG_HDR`, `pathdeck ls`.
 
 ## Build
 
